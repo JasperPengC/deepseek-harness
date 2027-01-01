@@ -376,9 +376,11 @@ jobs:
             pnpm --dir apps/desktop exec electron-sparkle-updater generate-appcast "$update_assets" \
               --ed-key-file "$SPARKLE_ED_PRIVATE_KEY_FILE" \
               --download-url-prefix "$feed_prefix"
-            appcast="$update_assets/appcast.xml"
-            mv "$appcast" "$update_assets/appcast-$UPDATE_CHANNEL.xml"
             appcast="$update_assets/appcast-$UPDATE_CHANNEL.xml"
+            if [[ ! -f "$appcast" ]]; then
+              echo "Sparkle did not generate the expected channel appcast: $appcast" >&2
+              exit 1
+            fi
             sparkle_pkg_entry="$(node -p "require.resolve('electron-sparkle-updater', { paths: ['./apps/desktop'] })")"
             sparkle_bin="$(dirname "$(dirname "$sparkle_pkg_entry")")/native/vendor/bin"
             if [[ ! -x "$sparkle_bin/sign_update" ]]; then
@@ -658,8 +660,9 @@ jobs:
           "$RUNNER_TEMP/sparkle-tools/bin/generate_appcast" \
             --ed-key-file "$key_file" \
             --download-url-prefix "$feed_prefix" \
+            -o "$feed_assets/appcast-$UPDATE_CHANNEL.xml" \
             "$feed_assets"
-          mv "$feed_assets/appcast.xml" "release-assets/appcast-$UPDATE_CHANNEL.xml"
+          cp "$feed_assets/appcast-$UPDATE_CHANNEL.xml" "release-assets/appcast-$UPDATE_CHANNEL.xml"
           expected_signature="$("$RUNNER_TEMP/sparkle-tools/bin/sign_update" --ed-key-file "$key_file" -p "$update_zip")"
           python3 - "release-assets/appcast-$UPDATE_CHANNEL.xml" "$update_zip" "$expected_signature" <<'PY'
           import os
