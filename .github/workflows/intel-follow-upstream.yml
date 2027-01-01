@@ -267,6 +267,8 @@ jobs:
           PY
           git apply --check "$RUNNER_TEMP/sparkle-intel-updates.patch"
           git apply "$RUNNER_TEMP/sparkle-intel-updates.patch"
+          git apply --check "$GITHUB_WORKSPACE/automation/.dsh-downstream/patches/0003-sparkle-channel-smoke-validation.patch"
+          git apply "$GITHUB_WORKSPACE/automation/.dsh-downstream/patches/0003-sparkle-channel-smoke-validation.patch"
           python3 - "$GITHUB_WORKSPACE/automation/.dsh-downstream/patches/electron-sparkle-updater@0.5.3.patch.b64" "$GITHUB_WORKSPACE/upstream/patches/electron-sparkle-updater@0.5.3.patch" <<'PY'
           import base64
           import sys
