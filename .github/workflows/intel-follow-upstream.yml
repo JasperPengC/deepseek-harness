@@ -367,9 +367,9 @@ jobs:
           shasum -a 256 -c ./*.sha256
           args=(--verify-tag --title "DeepSeek Harness $SOURCE_TAG · Intel Mac" --notes-file RELEASE_NOTES.md)
           if [[ "$SOURCE_TAG" == *-* ]]; then args+=(--prerelease); fi
-          if gh release view "$SOURCE_TAG" >/dev/null 2>&1; then
-            gh release upload "$SOURCE_TAG" ./*.dmg ./*.sha256 --clobber
-            gh release edit "$SOURCE_TAG" "${args[@]}" --draft=false
+          if gh release view "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$SOURCE_TAG" ./*.dmg ./*.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$SOURCE_TAG" "${args[@]}" --draft=false --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$SOURCE_TAG" ./*.dmg ./*.sha256 "${args[@]}"
+            gh release create "$SOURCE_TAG" ./*.dmg ./*.sha256 "${args[@]}" --repo "$GITHUB_REPOSITORY"
           fi
