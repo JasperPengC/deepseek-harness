@@ -311,17 +311,22 @@ jobs:
           expected_tag, notes_path = sys.argv[1:]
           with open(notes_path, encoding="utf-8") as notes_file:
               first_line = notes_file.readline().rstrip("\n")
-          match = re.fullmatch(r"Built from the official `([^`]+)` source tag \(`([0-9a-f]{40})`\)\.", first_line)
+          match = re.fullmatch(r"Built from the official `([^`]+)` source tag \(`([0-9a-f]{40})?`\)\.", first_line)
           if not match or match.group(1) != expected_tag:
               raise SystemExit("Artifact release notes do not match the selected upstream tag.")
-          print(match.group(2))
+          print(match.group(2) or "")
           PY
           )"
-          if [[ -n "$BUILD_SOURCE_SHA" && "$artifact_sha" != "$BUILD_SOURCE_SHA" ]]; then
-            echo "Artifact source SHA $artifact_sha does not match build output $BUILD_SOURCE_SHA." >&2
+          upstream_sha="$(gh api "repos/deepseek-ai/deepseek-harness/commits/$SOURCE_TAG" -q '.sha')"
+          if [[ -n "$artifact_sha" && "$artifact_sha" != "$upstream_sha" ]]; then
+            echo "Artifact source SHA $artifact_sha does not match upstream tag $upstream_sha." >&2
             exit 1
           fi
-          echo "VERIFIED_SOURCE_SHA=$artifact_sha" >> "$GITHUB_ENV"
+          if [[ -n "$BUILD_SOURCE_SHA" && "$BUILD_SOURCE_SHA" != "$upstream_sha" ]]; then
+            echo "Build output SHA $BUILD_SOURCE_SHA does not match upstream tag $upstream_sha." >&2
+            exit 1
+          fi
+          echo "VERIFIED_SOURCE_SHA=$upstream_sha" >> "$GITHUB_ENV"
           (cd release-assets && shasum -a 256 -c "$dmg.sha256")
       - name: Pin the fork tag to the exact upstream source commit
         run: |
