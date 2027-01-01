@@ -1,0 +1,275 @@
+name: Follow upstream for Intel macOS
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Upstream dsh-v* tag to package. Leave blank to use the newest tag.
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intel-macos-follow-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream-master:
+    name: Fast-forward the upstream mirror branch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the automation branch
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Fast-forward master from the official repository
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/deepseek-ai/deepseek-harness.git \
+            refs/heads/master:refs/remotes/upstream/master
+          git fetch origin refs/heads/master:refs/remotes/origin/master
+          if ! git merge-base --is-ancestor refs/remotes/origin/master refs/remotes/upstream/master; then
+            echo 'Fork master has diverged from upstream. Refusing to overwrite it.' >&2
+            exit 1
+          fi
+          if git rev-parse refs/remotes/origin/master | grep -Fxq "$(git rev-parse refs/remotes/upstream/master)"; then
+            echo 'Fork master already matches upstream master.'
+            exit 0
+          fi
+          git push origin refs/remotes/upstream/master:refs/heads/master
+
+  discover:
+    name: Find the newest upstream tag
+    runs-on: ubuntu-24.04
+    outputs:
+      source_tag: ${{ steps.tag.outputs.source_tag }}
+      release_needed: ${{ steps.tag.outputs.release_needed }}
+    steps:
+      - name: Resolve source tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.source_tag || '' }}
+        run: |
+          set -euo pipefail
+          refs="$(git ls-remote --tags --refs https://github.com/deepseek-ai/deepseek-harness.git 'refs/tags/dsh-v*' | awk '{print $2}' | sed 's#^refs/tags/##')"
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            if [[ ! "$REQUESTED_TAG" =~ ^dsh-v[0-9][0-9A-Za-z.-]*$ ]] || ! grep -Fxq "$REQUESTED_TAG" <<<"$refs"; then
+              echo "Requested upstream tag is invalid or missing: $REQUESTED_TAG" >&2
+              exit 1
+            fi
+            source_tag="$REQUESTED_TAG"
+          else
+            source_tag="$(printf '%s\n' "$refs" | sort -Vr | head -n 1)"
+          fi
+          if [[ -z "$source_tag" ]]; then
+            echo 'No upstream dsh-v* tags were found.' >&2
+            exit 1
+          fi
+          status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$source_tag")"
+          case "$status" in
+            200)
+              release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$source_tag")"
+              version="${source_tag#dsh-v}"
+              expected_dmg="deepseek-harness-${version}-mac-x64-unsigned.dmg"
+              draft="$(jq -r '.draft' <<<"$release")"
+              assets="$(jq -r '.assets[].name' <<<"$release")"
+              if [[ "$draft" == false ]] && grep -Fxq "$expected_dmg" <<<"$assets" && grep -Fxq "$expected_dmg.sha256" <<<"$assets"; then
+                release_needed=false
+              else
+                release_needed=true
+              fi
+              ;;
+            404) release_needed=true ;;
+            *) echo "Could not check fork release for $source_tag (HTTP $status)." >&2; exit 1 ;;
+          esac
+          echo "source_tag=$source_tag" >> "$GITHUB_OUTPUT"
+          echo "release_needed=$release_needed" >> "$GITHUB_OUTPUT"
+          echo "Selected $source_tag; release_needed=$release_needed"
+
+  build-intel:
+    name: Build and verify unsigned x86_64 DMG
+    needs: discover
+    if: needs.discover.outputs.release_needed == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    outputs:
+      source_sha: ${{ steps.source.outputs.source_sha }}
+    steps:
+      - name: Check out fork automation files
+        uses: actions/checkout@v7.0.1
+        with:
+          path: automation
+          persist-credentials: false
+      - name: Check out the selected upstream tag
+        id: source
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: ${{ needs.discover.outputs.source_tag }}
+          path: upstream
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify source tag and apply the local UI patch
+        working-directory: upstream
+        env:
+          SOURCE_TAG: ${{ needs.discover.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          if [[ "$SOURCE_TAG" != "dsh-v$version" ]]; then
+            echo "Source tag $SOURCE_TAG does not match package version $version." >&2
+            exit 1
+          fi
+          git apply --unidiff-zero --check "$GITHUB_WORKSPACE/automation/.dsh-downstream/patches/0001-readable-build-version.patch"
+          git apply --unidiff-zero "$GITHUB_WORKSPACE/automation/.dsh-downstream/patches/0001-readable-build-version.patch"
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v5.0.0
+        with:
+          package_json_file: upstream/package.json
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Set up Node.js
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+          cache-dependency-path: upstream/pnpm-lock.yaml
+      - name: Confirm the runner and Node.js are Intel
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]]
+          [[ "$(node -p 'process.arch')" == x64 ]]
+      - name: Install locked dependencies
+        working-directory: upstream
+        run: pnpm install --frozen-lockfile
+      - name: Build the Intel Mac installer
+        working-directory: upstream
+        env:
+          DSH_TELEMETRY_DISABLED: '1'
+        run: pnpm run package:desktop:mac:x64:unsigned
+      - name: Verify the installer architecture and prepare release metadata
+        id: artifact
+        working-directory: upstream
+        env:
+          SOURCE_TAG: ${{ needs.discover.outputs.source_tag }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          output_dir='apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts'
+          image_count="$(find "$output_dir" -type f -name '*-mac-x64-unsigned.dmg' -print | wc -l | tr -d ' ')"
+          if [[ "$image_count" -ne 1 ]]; then
+            echo "Expected one Intel unsigned DMG in $output_dir, found $image_count." >&2
+            exit 1
+          fi
+          dmg="$(find "$output_dir" -type f -name '*-mac-x64-unsigned.dmg' -print -quit)"
+          mountpoint="$RUNNER_TEMP/dsh-intel-dmg"
+          mkdir -p "$mountpoint"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mountpoint" "$dmg" >/dev/null
+          detach_dmg() { hdiutil detach "$mountpoint" -quiet || true; }
+          trap detach_dmg EXIT
+          app="$(find "$mountpoint" -type d -name '*.app' -print -quit)"
+          if [[ -z "$app" ]]; then
+            echo 'The DMG does not contain a macOS application bundle.' >&2
+            exit 1
+          fi
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          architectures="$(lipo -archs "$app/Contents/MacOS/$executable")"
+          if [[ " $architectures " != *' x86_64 '* ]]; then
+            echo "Expected x86_64 in packaged executable, got: $architectures" >&2
+            exit 1
+          fi
+          detach_dmg
+          trap - EXIT
+          release_assets="$RUNNER_TEMP/release-assets"
+          mkdir -p "$release_assets"
+          cp "$dmg" "$release_assets/"
+          (cd "$(dirname "$dmg")" && shasum -a 256 "$(basename "$dmg")") > "$release_assets/$(basename "$dmg").sha256"
+          cat > "$RUNNER_TEMP/RELEASE_NOTES.md" <<EOF
+          Built from the official `$SOURCE_TAG` source tag (`$SOURCE_SHA`).
+
+          - Target: Intel Mac (x86_64)
+          - Installer: not signed with a Developer ID and not notarized
+          - Updates: download and install a newer DMG manually
+
+          macOS may require the user to approve opening this app. This build does not provide in-app updates.
+          EOF
+          cp "$RUNNER_TEMP/RELEASE_NOTES.md" "$release_assets/"
+          echo "release_assets=$release_assets" >> "$GITHUB_OUTPUT"
+      - name: Upload verified release files
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: intel-macos-${{ needs.discover.outputs.source_tag }}
+          path: ${{ steps.artifact.outputs.release_assets }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish the verified installer
+    needs: [discover, build-intel]
+    if: needs.discover.outputs.release_needed == 'true' && needs.build-intel.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_TAG: ${{ needs.discover.outputs.source_tag }}
+      SOURCE_SHA: ${{ needs.build-intel.outputs.source_sha }}
+    steps:
+      - name: Check out fork automation files
+        uses: actions/checkout@v7.0.1
+        with:
+          path: automation
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Download the verified installer
+        uses: actions/download-artifact@v7.0.1
+        with:
+          name: intel-macos-${{ needs.discover.outputs.source_tag }}
+          path: release-assets
+      - name: Pin the fork tag to the exact upstream source commit
+        run: |
+          set -euo pipefail
+          git -C automation fetch --no-tags https://github.com/deepseek-ai/deepseek-harness.git \
+            "refs/tags/$SOURCE_TAG:refs/tags/$SOURCE_TAG"
+          fetched_sha="$(git -C automation rev-parse "$SOURCE_TAG^{commit}")"
+          if [[ "$fetched_sha" != "$SOURCE_SHA" ]]; then
+            echo "Upstream tag moved during packaging. Expected $SOURCE_SHA, got $fetched_sha." >&2
+            exit 1
+          fi
+          if git -C automation ls-remote --exit-code origin "refs/tags/$SOURCE_TAG" >/dev/null 2>&1; then
+            git -C automation fetch origin "refs/tags/$SOURCE_TAG:refs/tags/$SOURCE_TAG"
+            existing_sha="$(git -C automation rev-parse "$SOURCE_TAG^{commit}")"
+            if [[ "$existing_sha" != "$SOURCE_SHA" ]]; then
+              echo "Fork tag $SOURCE_TAG points to a different commit." >&2
+              exit 1
+            fi
+          else
+            git -C automation push origin "refs/tags/$SOURCE_TAG:refs/tags/$SOURCE_TAG"
+          fi
+      - name: Publish the DMG and checksum
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shasum -a 256 -c ./*.sha256
+          args=(--verify-tag --title "DeepSeek Harness $SOURCE_TAG · Intel Mac" --notes-file RELEASE_NOTES.md)
+          if [[ "$SOURCE_TAG" == *-* ]]; then args+=(--prerelease); fi
+          if gh release view "$SOURCE_TAG" >/dev/null 2>&1; then
+            gh release upload "$SOURCE_TAG" ./*.dmg ./*.sha256 --clobber
+            gh release edit "$SOURCE_TAG" "${args[@]}" --draft=false
+          else
+            gh release create "$SOURCE_TAG" ./*.dmg ./*.sha256 "${args[@]}"
+          fi

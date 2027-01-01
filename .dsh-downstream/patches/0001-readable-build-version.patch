@@ -1,0 +1,36 @@
+diff --git a/packages/client/ui-sidebar/src/client/SidebarRoot.module.css b/packages/client/ui-sidebar/src/client/SidebarRoot.module.css
+index 298f1723..4f588268 100644
+--- a/packages/client/ui-sidebar/src/client/SidebarRoot.module.css
++++ b/packages/client/ui-sidebar/src/client/SidebarRoot.module.css
+@@ -404,5 +404,5 @@
+-  height: 10px;
+-  padding: 0 3px;
+-  border-radius: 2px;
+-  color: var(--dsw-alias-label-primary-inverted);
+-  background: var(--dsw-alias-label-primary);
++  height: 11px;
++  padding: 0 5px;
++  border-radius: 4px;
++  color: var(--dsw-alias-label-secondary);
++  background: var(--dsw-alias-interactive-bg-hover);
+@@ -410 +410 @@
+-  font-size: 6px;
++  font-size: 8px;
+@@ -412 +412 @@
+-  line-height: 10px;
++  line-height: 11px;
+diff --git a/packages/client/ui-sidebar/tests/sidebar-styles.client.spec.ts b/packages/client/ui-sidebar/tests/sidebar-styles.client.spec.ts
+index 2dc74387..3dd68c5e 100644
+--- a/packages/client/ui-sidebar/tests/sidebar-styles.client.spec.ts
++++ b/packages/client/ui-sidebar/tests/sidebar-styles.client.spec.ts
+@@ -57,0 +58,10 @@ describe('SidebarRoot.module.css', () => {
++  it('keeps the local build version readable with a quiet secondary chip', () => {
++    const version = declarations('.buildVersion')
++    expect(version?.get('height')).toBe('11px')
++    expect(version?.get('padding')).toBe('0 5px')
++    expect(version?.get('border-radius')).toBe('4px')
++    expect(version?.get('color')).toBe('var(--dsw-alias-label-secondary)')
++    expect(version?.get('background')).toBe('var(--dsw-alias-interactive-bg-hover)')
++    expect(version?.get('font-size')).toBe('8px')
++  })
++
