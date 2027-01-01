@@ -10,6 +10,11 @@ on:
         type: string
         required: false
         default: ''
+      artifact_run_id:
+        description: Reuse a verified artifact from a completed run of this workflow.
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -78,6 +83,7 @@ jobs:
             --header "Authorization: Bearer $GH_TOKEN" \
             --header 'Accept: application/vnd.github+json' \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$source_tag")"
+          upstream_sha="$(gh api "repos/deepseek-ai/deepseek-harness/commits/$source_tag" -q '.sha')"
           case "$status" in
             200)
               release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$source_tag")"
@@ -85,7 +91,12 @@ jobs:
               expected_dmg="deepseek-harness-${version}-mac-x64-unsigned.dmg"
               draft="$(jq -r '.draft' <<<"$release")"
               assets="$(jq -r '.assets[].name' <<<"$release")"
-              if [[ "$draft" == false ]] && grep -Fxq "$expected_dmg" <<<"$assets" && grep -Fxq "$expected_dmg.sha256" <<<"$assets"; then
+              release_body="$(jq -r '.body // ""' <<<"$release")"
+              release_source_sha="$(sed -nE '1s/^Built from the official `[^`]+` source tag \(`([0-9a-f]{40})`\)\.$/\1/p' <<<"$release_body")"
+              if [[ "$draft" == false ]] && \
+                [[ "$release_source_sha" == "$upstream_sha" ]] && \
+                grep -Fxq "$expected_dmg" <<<"$assets" && \
+                grep -Fxq "$expected_dmg.sha256" <<<"$assets"; then
                 release_needed=false
               else
                 release_needed=true
@@ -101,7 +112,7 @@ jobs:
   build-intel:
     name: Build and verify unsigned x86_64 DMG
     needs: discover
-    if: needs.discover.outputs.release_needed == 'true'
+    if: needs.discover.outputs.release_needed == 'true' && inputs.artifact_run_id == ''
     runs-on: macos-26-intel
     timeout-minutes: 180
     permissions:
@@ -211,7 +222,7 @@ jobs:
           cp "$RUNNER_TEMP/RELEASE_NOTES.md" "$release_assets/"
           echo "release_assets=$release_assets" >> "$GITHUB_OUTPUT"
       - name: Upload verified release files
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: intel-macos-${{ needs.discover.outputs.source_tag }}
           path: ${{ steps.artifact.outputs.release_assets }}
@@ -221,14 +232,20 @@ jobs:
   publish-release:
     name: Publish the verified installer
     needs: [discover, build-intel]
-    if: needs.discover.outputs.release_needed == 'true' && needs.build-intel.result == 'success'
+    if: >-
+      always() &&
+      needs.discover.outputs.release_needed == 'true' &&
+      (needs.build-intel.result == 'success' ||
+       (inputs.artifact_run_id != '' && needs.build-intel.result == 'skipped'))
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       SOURCE_TAG: ${{ needs.discover.outputs.source_tag }}
-      SOURCE_SHA: ${{ needs.build-intel.outputs.source_sha }}
+      ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id || github.run_id }}
+      EXPECTED_ARTIFACT: intel-macos-${{ needs.discover.outputs.source_tag }}
     steps:
       - name: Check out fork automation files
         uses: actions/checkout@v7.0.1
@@ -236,25 +253,90 @@ jobs:
           path: automation
           fetch-depth: 0
           persist-credentials: true
+      - name: Verify the source run and artifact
+        run: |
+          set -euo pipefail
+          default_branch="$(gh api "repos/$GITHUB_REPOSITORY" -q '.default_branch')"
+          if [[ "$GITHUB_REF" != "refs/heads/$default_branch" ]]; then
+            echo "Publishing is only allowed from the default branch ($default_branch)." >&2
+            exit 1
+          fi
+          if [[ ! "$ARTIFACT_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "Invalid artifact run ID: $ARTIFACT_RUN_ID" >&2
+            exit 1
+          fi
+          if [[ "$ARTIFACT_RUN_ID" != "$GITHUB_RUN_ID" ]]; then
+            run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID")"
+            run_status="$(jq -r '.status' <<<"$run")"
+            workflow_path="$(jq -r '.path // ""' <<<"$run")"
+            workflow_path="${workflow_path%%@*}"
+            source_repo="$(jq -r '.head_repository.full_name // ""' <<<"$run")"
+            source_branch="$(jq -r '.head_branch // ""' <<<"$run")"
+            if [[ "$run_status" != completed || "$workflow_path" != '.github/workflows/intel-follow-upstream.yml' || "$source_repo" != "$GITHUB_REPOSITORY" || "$source_branch" != "$default_branch" ]]; then
+              echo 'Artifact run must be a completed run of this workflow on the default branch in this repository.' >&2
+              exit 1
+            fi
+            jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID/jobs?per_page=100")"
+            if ! jq -e 'any(.jobs[]; .name == "Build and verify unsigned x86_64 DMG" and .status == "completed" and .conclusion == "success")' <<<"$jobs" >/dev/null; then
+              echo 'Artifact run does not contain a successful Intel build job.' >&2
+              exit 1
+            fi
+          fi
+          artifacts="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID/artifacts")"
+          if ! jq -e --arg name "$EXPECTED_ARTIFACT" 'any(.artifacts[]; .name == $name and .expired == false)' <<<"$artifacts" >/dev/null; then
+            echo "Expected non-expired artifact $EXPECTED_ARTIFACT was not found in run $ARTIFACT_RUN_ID." >&2
+            exit 1
+          fi
       - name: Download the verified installer
-        uses: actions/download-artifact@v7.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
-          name: intel-macos-${{ needs.discover.outputs.source_tag }}
+          name: ${{ env.EXPECTED_ARTIFACT }}
           path: release-assets
+          run-id: ${{ env.ARTIFACT_RUN_ID }}
+          github-token: ${{ github.token }}
+      - name: Verify source metadata and checksum
+        env:
+          BUILD_SOURCE_SHA: ${{ needs.build-intel.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          dmg="deepseek-harness-${SOURCE_TAG#dsh-v}-mac-x64-unsigned.dmg"
+          if [[ ! -f "release-assets/$dmg" || ! -f "release-assets/$dmg.sha256" || ! -f release-assets/RELEASE_NOTES.md ]]; then
+            echo 'Artifact is missing the expected DMG, checksum, or release notes.' >&2
+            exit 1
+          fi
+          artifact_sha="$(python3 - "$SOURCE_TAG" release-assets/RELEASE_NOTES.md <<'PY'
+          import re
+          import sys
+
+          expected_tag, notes_path = sys.argv[1:]
+          with open(notes_path, encoding="utf-8") as notes_file:
+              first_line = notes_file.readline().rstrip("\n")
+          match = re.fullmatch(r"Built from the official `([^`]+)` source tag \(`([0-9a-f]{40})`\)\.", first_line)
+          if not match or match.group(1) != expected_tag:
+              raise SystemExit("Artifact release notes do not match the selected upstream tag.")
+          print(match.group(2))
+          PY
+          )"
+          if [[ -n "$BUILD_SOURCE_SHA" && "$artifact_sha" != "$BUILD_SOURCE_SHA" ]]; then
+            echo "Artifact source SHA $artifact_sha does not match build output $BUILD_SOURCE_SHA." >&2
+            exit 1
+          fi
+          echo "VERIFIED_SOURCE_SHA=$artifact_sha" >> "$GITHUB_ENV"
+          (cd release-assets && shasum -a 256 -c "$dmg.sha256")
       - name: Pin the fork tag to the exact upstream source commit
         run: |
           set -euo pipefail
           git -C automation fetch --no-tags https://github.com/deepseek-ai/deepseek-harness.git \
             "refs/tags/$SOURCE_TAG:refs/tags/$SOURCE_TAG"
           fetched_sha="$(git -C automation rev-parse "$SOURCE_TAG^{commit}")"
-          if [[ "$fetched_sha" != "$SOURCE_SHA" ]]; then
-            echo "Upstream tag moved during packaging. Expected $SOURCE_SHA, got $fetched_sha." >&2
+          if [[ "$fetched_sha" != "$VERIFIED_SOURCE_SHA" ]]; then
+            echo "Upstream tag moved during packaging. Expected $VERIFIED_SOURCE_SHA, got $fetched_sha." >&2
             exit 1
           fi
           if git -C automation ls-remote --exit-code origin "refs/tags/$SOURCE_TAG" >/dev/null 2>&1; then
             git -C automation fetch origin "refs/tags/$SOURCE_TAG:refs/tags/$SOURCE_TAG"
             existing_sha="$(git -C automation rev-parse "$SOURCE_TAG^{commit}")"
-            if [[ "$existing_sha" != "$SOURCE_SHA" ]]; then
+            if [[ "$existing_sha" != "$VERIFIED_SOURCE_SHA" ]]; then
               echo "Fork tag $SOURCE_TAG points to a different commit." >&2
               exit 1
             fi
