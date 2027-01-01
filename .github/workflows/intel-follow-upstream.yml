@@ -115,7 +115,7 @@ jobs:
           path: automation
           persist-credentials: false
       - name: Check out the selected upstream tag
-        id: source
+        id: upstream-checkout
         uses: actions/checkout@v7.0.1
         with:
           repository: deepseek-ai/deepseek-harness
@@ -124,6 +124,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
       - name: Verify source tag and apply the local UI patch
+        id: source
         working-directory: upstream
         env:
           SOURCE_TAG: ${{ needs.discover.outputs.source_tag }}
