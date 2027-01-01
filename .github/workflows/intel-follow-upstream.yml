@@ -26,6 +26,7 @@ concurrency:
 jobs:
   sync-upstream-master:
     name: Fast-forward the upstream mirror branch
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -63,6 +64,7 @@ jobs:
     outputs:
       source_tag: ${{ steps.tag.outputs.source_tag }}
       release_needed: ${{ steps.tag.outputs.release_needed }}
+      update_channel: ${{ steps.tag.outputs.update_channel }}
     steps:
       - name: Resolve source tag
         id: tag
@@ -85,6 +87,11 @@ jobs:
             echo 'No upstream dsh-v* tags were found.' >&2
             exit 1
           fi
+          if [[ "$source_tag" == *-* ]]; then
+            update_channel=nightly
+          else
+            update_channel=stable
+          fi
           status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             --header "Authorization: Bearer $GH_TOKEN" \
             --header 'Accept: application/vnd.github+json' \
@@ -102,7 +109,9 @@ jobs:
               if [[ "$draft" == false ]] && \
                 [[ "$release_source_sha" == "$upstream_sha" ]] && \
                 grep -Fxq "$expected_dmg" <<<"$assets" && \
-                grep -Fxq "$expected_dmg.sha256" <<<"$assets"; then
+                grep -Fxq "$expected_dmg.sha256" <<<"$assets" && \
+                grep -E -xq "deepseek-harness-${version}-mac-x64(-unsigned)?\\.zip" <<<"$assets" && \
+                grep -E -xq "deepseek-harness-${version}-mac-x64(-unsigned)?\\.zip.sha256" <<<"$assets"; then
                 release_needed=false
               else
                 release_needed=true
@@ -111,20 +120,48 @@ jobs:
             404) release_needed=true ;;
             *) echo "Could not check fork release for $source_tag (HTTP $status)." >&2; exit 1 ;;
           esac
+          feed_status="$(curl --silent --show-error --output "$RUNNER_TEMP/sparkle-feed-release.json" --write-out '%{http_code}' \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/sparkle-feed")"
+          if [[ "$feed_status" == 200 ]]; then
+            feed_release="$(cat "$RUNNER_TEMP/sparkle-feed-release.json")"
+            feed_draft="$(jq -r '.draft' <<<"$feed_release")"
+            feed_assets="$(jq -r '.assets[].name' <<<"$feed_release")"
+            feed_body="$(jq -r '.body // ""' <<<"$feed_release")"
+            if [[ "$feed_draft" == false ]] && \
+              grep -Fxq "appcast-$update_channel.xml" <<<"$feed_assets" && \
+              grep -Fq "Updated from the official $source_tag source tag ($upstream_sha)." <<<"$feed_body"; then
+              feed_needed=false
+            else
+              feed_needed=true
+            fi
+          elif [[ "$feed_status" == 404 ]]; then
+            feed_needed=true
+          else
+            echo "Could not check Sparkle feed release (HTTP $feed_status)." >&2
+            exit 1
+          fi
+          if [[ "$feed_needed" == true ]]; then release_needed=true; fi
           echo "source_tag=$source_tag" >> "$GITHUB_OUTPUT"
+          echo "update_channel=$update_channel" >> "$GITHUB_OUTPUT"
           echo "release_needed=$release_needed" >> "$GITHUB_OUTPUT"
           echo "Selected $source_tag; release_needed=$release_needed"
 
   build-intel:
-    name: Build and verify unsigned x86_64 DMG
+    name: Build and verify Intel DMG and Sparkle update archive
     needs: discover
-    if: needs.discover.outputs.release_needed == 'true' && inputs.artifact_run_id == ''
+    if: >-
+      inputs.artifact_run_id == '' &&
+      (needs.discover.outputs.release_needed == 'true' ||
+       github.ref != format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: macos-26-intel
     timeout-minutes: 180
     permissions:
       contents: read
     outputs:
       source_sha: ${{ steps.source.outputs.source_sha }}
+      signing_mode: ${{ steps.sparkle-key.outputs.signing_mode }}
     steps:
       - name: Check out fork automation files
         uses: actions/checkout@v7.0.1
@@ -140,7 +177,7 @@ jobs:
           path: upstream
           persist-credentials: false
           fetch-depth: 1
-      - name: Verify source tag and apply the local UI patch
+      - name: Verify source tag and apply the local patches
         id: source
         working-directory: upstream
         env:
@@ -154,6 +191,24 @@ jobs:
           fi
           git apply --unidiff-zero --check "$GITHUB_WORKSPACE/automation/.dsh-downstream/patches/0001-readable-build-version.patch"
           git apply --unidiff-zero "$GITHUB_WORKSPACE/automation/.dsh-downstream/patches/0001-readable-build-version.patch"
+          python3 - "$GITHUB_WORKSPACE/automation/.dsh-downstream/patches/0002-sparkle-intel-updates.patch.b64" "$RUNNER_TEMP/sparkle-intel-updates.patch" <<'PY'
+          import base64
+          import sys
+          from pathlib import Path
+
+          source, destination = map(Path, sys.argv[1:])
+          destination.write_bytes(base64.b64decode(b"".join(source.read_bytes().split()), validate=True))
+          PY
+          git apply --check "$RUNNER_TEMP/sparkle-intel-updates.patch"
+          git apply "$RUNNER_TEMP/sparkle-intel-updates.patch"
+          python3 - "$GITHUB_WORKSPACE/automation/.dsh-downstream/patches/electron-sparkle-updater@0.5.3.patch.b64" "$GITHUB_WORKSPACE/upstream/patches/electron-sparkle-updater@0.5.3.patch" <<'PY'
+          import base64
+          import sys
+          from pathlib import Path
+
+          source, destination = map(Path, sys.argv[1:])
+          destination.write_bytes(base64.b64decode(b"".join(source.read_bytes().split()), validate=True))
+          PY
           echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Set up pnpm
         uses: pnpm/action-setup@v5.0.0
@@ -171,20 +226,63 @@ jobs:
           set -euo pipefail
           [[ "$(uname -m)" == x86_64 ]]
           [[ "$(node -p 'process.arch')" == x64 ]]
+      - name: Prepare Sparkle signing key for validation
+        id: sparkle-key
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DSH_SPARKLE_FEED_BASE_URL: ${{ vars.DSH_SPARKLE_FEED_BASE_URL }}
+          SPARKLE_ED_PUBLIC_KEY: ${{ vars.SPARKLE_ED_PUBLIC_KEY }}
+          SOURCE_TAG: ${{ needs.discover.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          key_file="$RUNNER_TEMP/sparkle-ed-private-key"
+          if [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+            if [[ -z "$SPARKLE_ED_PUBLIC_KEY" ]]; then
+              echo 'Default-branch builds require the SPARKLE_ED_PUBLIC_KEY repository variable.' >&2
+              exit 1
+            fi
+            if [[ -z "$DSH_SPARKLE_FEED_BASE_URL" ]]; then
+              echo 'Default-branch publication requires the DSH_SPARKLE_FEED_BASE_URL repository variable.' >&2
+              exit 1
+            fi
+            public_key="$SPARKLE_ED_PUBLIC_KEY"
+            feed_base_url="${DSH_SPARKLE_FEED_BASE_URL%/}"
+            signing_mode=production
+          else
+            swift -e 'import CryptoKit; import Foundation; let key = Curve25519.Signing.PrivateKey(); try Data((key.rawRepresentation.base64EncodedString() + "\n").utf8).write(to: URL(fileURLWithPath: CommandLine.arguments[1])); print(key.publicKey.rawRepresentation.base64EncodedString())' "$key_file" > "$RUNNER_TEMP/sparkle-ed-public-key"
+            public_key="$(cat "$RUNNER_TEMP/sparkle-ed-public-key")"
+            feed_base_url="https://updates.example.invalid/$GITHUB_REPOSITORY/$SOURCE_TAG"
+            signing_mode=validation
+          fi
+          chmod 600 "$key_file"
+          [[ "$public_key" =~ ^[A-Za-z0-9+/]{43}=$ ]]
+          echo "SPARKLE_ED_PUBLIC_KEY=$public_key" >> "$GITHUB_ENV"
+          if [[ "$signing_mode" == validation ]]; then
+            echo "SPARKLE_ED_PRIVATE_KEY_FILE=$key_file" >> "$GITHUB_ENV"
+          fi
+          echo "DSH_SPARKLE_FEED_BASE_URL=$feed_base_url" >> "$GITHUB_ENV"
+          echo "signing_mode=$signing_mode" >> "$GITHUB_OUTPUT"
       - name: Install locked dependencies
         working-directory: upstream
         run: pnpm install --frozen-lockfile
+      - name: Prepare the Sparkle framework, bridge, and signing tools
+        working-directory: upstream/apps/desktop
+        run: pnpm exec electron-sparkle-updater rebuild --arch x64
       - name: Build the Intel Mac installer
         working-directory: upstream
         env:
           DSH_TELEMETRY_DISABLED: '1'
+          DSH_DESKTOP_UPDATE_CHANNEL: ${{ needs.discover.outputs.update_channel }}
         run: pnpm run package:desktop:mac:x64:unsigned
-      - name: Verify the installer architecture and prepare release metadata
+      - name: Verify Intel packages and Sparkle metadata
         id: artifact
         working-directory: upstream
         env:
           SOURCE_TAG: ${{ needs.discover.outputs.source_tag }}
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          UPDATE_CHANNEL: ${{ needs.discover.outputs.update_channel }}
+          SIGNING_MODE: ${{ steps.sparkle-key.outputs.signing_mode }}
         run: |
           set -euo pipefail
           output_dir='apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts'
@@ -194,6 +292,52 @@ jobs:
             exit 1
           fi
           dmg="$(find "$output_dir" -type f -name '*-mac-x64-unsigned.dmg' -print -quit)"
+          zip_count="$(find "$output_dir" -type f -name '*-mac-x64*.zip' -print | wc -l | tr -d ' ')"
+          if [[ "$zip_count" -ne 1 ]]; then
+            echo "Expected one Intel Sparkle update ZIP in $output_dir, found $zip_count." >&2
+            exit 1
+          fi
+          update_zip="$(find "$output_dir" -type f -name '*-mac-x64*.zip' -print -quit)"
+          update_assets="$RUNNER_TEMP/sparkle-update-assets"
+          mkdir -p "$update_assets"
+          cp "$update_zip" "$update_assets/"
+          appcast=''
+          if [[ "$SIGNING_MODE" == validation ]]; then
+            feed_prefix="https://github.com/$GITHUB_REPOSITORY/releases/download/$SOURCE_TAG/"
+            pnpm --dir apps/desktop exec electron-sparkle-updater generate-appcast "$update_assets" \
+              --ed-key-file "$SPARKLE_ED_PRIVATE_KEY_FILE" \
+              --download-url-prefix "$feed_prefix"
+            appcast="$update_assets/appcast.xml"
+            mv "$appcast" "$update_assets/appcast-$UPDATE_CHANNEL.xml"
+            appcast="$update_assets/appcast-$UPDATE_CHANNEL.xml"
+            sparkle_pkg_entry="$(node -p "require.resolve('electron-sparkle-updater', { paths: ['./apps/desktop'] })")"
+            sparkle_bin="$(dirname "$(dirname "$sparkle_pkg_entry")")/native/vendor/bin"
+            if [[ ! -x "$sparkle_bin/sign_update" ]]; then
+              echo 'Could not find Sparkle sign_update after preparing the bridge.' >&2
+              exit 1
+            fi
+            zip_signature="$("$sparkle_bin/sign_update" --ed-key-file "$SPARKLE_ED_PRIVATE_KEY_FILE" -p "$update_zip")"
+            python3 - "$appcast" "$update_zip" "$zip_signature" <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          appcast_path, archive_path, expected_signature = sys.argv[1:]
+          sparkle = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+          root = ET.parse(appcast_path).getroot()
+          enclosures = root.findall(".//enclosure")
+          matches = [item for item in enclosures if item.get(sparkle + "edSignature") == expected_signature]
+          if len(matches) != 1:
+              raise SystemExit("The appcast must contain exactly one enclosure signed for the built ZIP.")
+          enclosure = matches[0]
+          if enclosure.get("length") != str(os.path.getsize(archive_path)):
+              raise SystemExit("The appcast enclosure length does not match the update ZIP.")
+          expected_url_prefix = "https://github.com/" + os.environ["GITHUB_REPOSITORY"] + "/releases/download/"
+          if not enclosure.get("url", "").startswith(expected_url_prefix):
+              raise SystemExit("The validation appcast enclosure must use the versioned HTTPS release URL.")
+          print("Verified Sparkle Ed25519 archive signature and HTTPS enclosure.")
+          PY
+          fi
           mountpoint="$RUNNER_TEMP/dsh-intel-dmg"
           mkdir -p "$mountpoint"
           hdiutil attach -nobrowse -readonly -mountpoint "$mountpoint" "$dmg" >/dev/null
@@ -210,20 +354,46 @@ jobs:
             echo "Expected x86_64 in packaged executable, got: $architectures" >&2
             exit 1
           fi
+          /usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$app/Contents/Info.plist" | grep -Fxq "$SPARKLE_ED_PUBLIC_KEY"
+          feed_url="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$app/Contents/Info.plist")"
+          [[ "$feed_url" == "${DSH_SPARKLE_FEED_BASE_URL%/}/appcast-$UPDATE_CHANNEL.xml" ]]
+          codesign --verify --deep --strict "$app"
           detach_dmg
           trap - EXIT
+          zip_stage="$RUNNER_TEMP/dsh-intel-update-zip"
+          mkdir -p "$zip_stage"
+          ditto -x -k "$update_zip" "$zip_stage"
+          zip_app="$(find "$zip_stage" -maxdepth 2 -type d -name '*.app' -print -quit)"
+          if [[ -z "$zip_app" ]]; then
+            echo 'The Sparkle update ZIP does not contain a macOS application bundle.' >&2
+            exit 1
+          fi
+          zip_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$zip_app/Contents/Info.plist")"
+          zip_architectures="$(lipo -archs "$zip_app/Contents/MacOS/$zip_executable")"
+          if [[ " $zip_architectures " != *' x86_64 '* ]]; then
+            echo "Expected x86_64 in Sparkle ZIP application, got: $zip_architectures" >&2
+            exit 1
+          fi
+          /usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$zip_app/Contents/Info.plist" | grep -Fxq "$SPARKLE_ED_PUBLIC_KEY"
+          zip_feed_url="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$zip_app/Contents/Info.plist")"
+          [[ "$zip_feed_url" == "${DSH_SPARKLE_FEED_BASE_URL%/}/appcast-$UPDATE_CHANNEL.xml" ]]
+          codesign --verify --deep --strict "$zip_app"
           release_assets="$RUNNER_TEMP/release-assets"
           mkdir -p "$release_assets"
           cp "$dmg" "$release_assets/"
           (cd "$(dirname "$dmg")" && shasum -a 256 "$(basename "$dmg")") > "$release_assets/$(basename "$dmg").sha256"
+          cp "$update_zip" "$release_assets/"
+          (cd "$(dirname "$update_zip")" && shasum -a 256 "$(basename "$update_zip")") > "$release_assets/$(basename "$update_zip").sha256"
+          if [[ -n "$appcast" ]]; then cp "$appcast" "$release_assets/"; fi
+          printf '%s\n' "$SIGNING_MODE" > "$release_assets/SPARKLE_SIGNING_MODE"
           cat > "$RUNNER_TEMP/RELEASE_NOTES.md" <<EOF
           Built from the official $SOURCE_TAG source tag ($SOURCE_SHA).
 
           - Target: Intel Mac (x86_64)
           - Installer: not signed with a Developer ID and not notarized
-          - Updates: download and install a newer DMG manually
+          - Updates: Intel Sparkle update ZIP with an Ed25519 archive signature in the channel appcast
 
-          macOS may require the user to approve opening this app. This build does not provide in-app updates.
+          macOS may require the user to approve opening this app. Feature-branch validation uses a temporary Sparkle key and does not publish a release.
           EOF
           cp "$RUNNER_TEMP/RELEASE_NOTES.md" "$release_assets/"
           echo "release_assets=$release_assets" >> "$GITHUB_OUTPUT"
@@ -240,18 +410,21 @@ jobs:
     needs: [discover, build-intel]
     if: >-
       always() &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
       needs.discover.outputs.release_needed == 'true' &&
-      (needs.build-intel.result == 'success' ||
+      ((needs.build-intel.result == 'success' && needs.build-intel.outputs.signing_mode == 'production') ||
        (inputs.artifact_run_id != '' && needs.build-intel.result == 'skipped'))
-    runs-on: ubuntu-24.04
+    runs-on: macos-26-intel
     permissions:
       actions: read
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       SOURCE_TAG: ${{ needs.discover.outputs.source_tag }}
+      UPDATE_CHANNEL: ${{ needs.discover.outputs.update_channel }}
       ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id || github.run_id }}
       EXPECTED_ARTIFACT: intel-macos-${{ needs.discover.outputs.source_tag }}
+      DSH_SPARKLE_FEED_BASE_URL: ${{ vars.DSH_SPARKLE_FEED_BASE_URL }}
     steps:
       - name: Check out fork automation files
         uses: actions/checkout@v7.0.1
@@ -283,7 +456,7 @@ jobs:
               exit 1
             fi
             jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID/jobs?per_page=100")"
-            if ! jq -e 'any(.jobs[]; .name == "Build and verify unsigned x86_64 DMG" and .status == "completed" and .conclusion == "success")' <<<"$jobs" >/dev/null; then
+            if ! jq -e 'any(.jobs[]; .name == "Build and verify Intel DMG and Sparkle update archive" and .status == "completed" and .conclusion == "success")' <<<"$jobs" >/dev/null; then
               echo 'Artifact run does not contain a successful Intel build job.' >&2
               exit 1
             fi
@@ -306,8 +479,13 @@ jobs:
         run: |
           set -euo pipefail
           dmg="deepseek-harness-${SOURCE_TAG#dsh-v}-mac-x64-unsigned.dmg"
-          if [[ ! -f "release-assets/$dmg" || ! -f "release-assets/$dmg.sha256" || ! -f release-assets/RELEASE_NOTES.md ]]; then
-            echo 'Artifact is missing the expected DMG, checksum, or release notes.' >&2
+          update_zip="$(find release-assets -maxdepth 1 -type f -name '*-mac-x64*.zip' -print -quit)"
+          if [[ ! -f "release-assets/$dmg" || ! -f "release-assets/$dmg.sha256" || -z "$update_zip" || ! -f "$update_zip.sha256" || ! -f release-assets/RELEASE_NOTES.md || ! -f release-assets/SPARKLE_SIGNING_MODE ]]; then
+            echo 'Artifact is missing the expected DMG, ZIP, checksum, signing mode, or release notes.' >&2
+            exit 1
+          fi
+          if [[ "$(cat release-assets/SPARKLE_SIGNING_MODE)" != production ]]; then
+            echo 'Only an artifact built with the production Sparkle public key can be published.' >&2
             exit 1
           fi
           artifact_sha="$(python3 - "$SOURCE_TAG" release-assets/RELEASE_NOTES.md <<'PY'
@@ -350,11 +528,88 @@ jobs:
 
           - Target: Intel Mac (x86_64)
           - Installer: not signed with a Developer ID and not notarized
-          - Updates: download and install a newer DMG manually
+          - Updates: Sparkle Ed25519 channel feed and ZIP
 
-          macOS may require the user to approve opening this app. This build does not provide in-app updates.
+          macOS may require the user to approve opening this app.
           EOF
           (cd release-assets && shasum -a 256 -c "$dmg.sha256")
+          (cd release-assets && shasum -a 256 -c "$(basename "$update_zip").sha256")
+      - name: Download pinned Sparkle feed tools
+        run: |
+          set -euo pipefail
+          tools_dir="$RUNNER_TEMP/sparkle-tools"
+          archive="$RUNNER_TEMP/sparkle-tools.tar.xz"
+          mkdir -p "$tools_dir"
+          curl -fLsS --retry 3 'https://github.com/sparkle-project/Sparkle/releases/download/2.9.4/Sparkle-2.9.4.tar.xz' -o "$archive"
+          printf '%s  %s\n' 'ce89daf967db1e1893ed3ebd67575ed82d3902563e3191ca92aaec9164fbdef9' "$archive" | shasum -a 256 -c -
+          tar -xf "$archive" -C "$tools_dir" bin/generate_appcast bin/sign_update
+          chmod +x "$tools_dir/bin/generate_appcast" "$tools_dir/bin/sign_update"
+      - name: Generate and verify the Sparkle channel appcast
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+          SPARKLE_ED_PUBLIC_KEY: ${{ vars.SPARKLE_ED_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          expected_feed_base="https://github.com/$GITHUB_REPOSITORY/releases/download/sparkle-feed"
+          if [[ "$DSH_SPARKLE_FEED_BASE_URL" != "$expected_feed_base" ]]; then
+            echo "DSH_SPARKLE_FEED_BASE_URL must equal $expected_feed_base for this publisher." >&2
+            exit 1
+          fi
+          key_file="$RUNNER_TEMP/sparkle-ed-private-key"
+          private_key="$(printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | tr -d '[:space:]')"
+          if [[ ! "$private_key" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+            echo 'SPARKLE_ED_PRIVATE_KEY must contain the base64-encoded 32-byte Sparkle Ed25519 private seed.' >&2
+            exit 1
+          fi
+          derived_public_key="$(swift -e 'import CryptoKit; import Foundation; guard let raw = Data(base64Encoded: CommandLine.arguments[1]) else { fatalError("Invalid base64 private key") }; let key = try Curve25519.Signing.PrivateKey(rawRepresentation: raw); print(key.publicKey.rawRepresentation.base64EncodedString())' "$private_key")"
+          if [[ "$derived_public_key" != "$SPARKLE_ED_PUBLIC_KEY" ]]; then
+            echo 'SPARKLE_ED_PRIVATE_KEY does not match the configured SPARKLE_ED_PUBLIC_KEY.' >&2
+            exit 1
+          fi
+          printf '%s\n' "$private_key" > "$key_file"
+          chmod 600 "$key_file"
+          trap 'rm -f "$key_file"' EXIT
+          update_zip="$(find release-assets -maxdepth 1 -type f -name '*-mac-x64*.zip' -print -quit)"
+          ditto -x -k "$update_zip" "$RUNNER_TEMP/sparkle-zip-inspection"
+          app="$(find "$RUNNER_TEMP/sparkle-zip-inspection" -maxdepth 2 -type d -name '*.app' -print -quit)"
+          if [[ -z "$app" ]]; then
+            echo 'Sparkle update ZIP does not contain an application bundle.' >&2
+            exit 1
+          fi
+          embedded_key="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$app/Contents/Info.plist")"
+          [[ "$embedded_key" == "$SPARKLE_ED_PUBLIC_KEY" ]]
+          configured_feed="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$app/Contents/Info.plist")"
+          [[ "$configured_feed" == "$expected_feed_base/appcast-$UPDATE_CHANNEL.xml" ]]
+          codesign --verify --deep --strict "$app"
+          feed_prefix="https://github.com/$GITHUB_REPOSITORY/releases/download/$SOURCE_TAG/"
+          feed_assets="$RUNNER_TEMP/sparkle-feed-assets"
+          mkdir -p "$feed_assets"
+          cp "$update_zip" "$feed_assets/"
+          "$RUNNER_TEMP/sparkle-tools/bin/generate_appcast" \
+            --ed-key-file "$key_file" \
+            --download-url-prefix "$feed_prefix" \
+            "$feed_assets"
+          mv "$feed_assets/appcast.xml" "release-assets/appcast-$UPDATE_CHANNEL.xml"
+          expected_signature="$("$RUNNER_TEMP/sparkle-tools/bin/sign_update" --ed-key-file "$key_file" -p "$update_zip")"
+          python3 - "release-assets/appcast-$UPDATE_CHANNEL.xml" "$update_zip" "$expected_signature" <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          feed_path, archive_path, expected_signature = sys.argv[1:]
+          sparkle = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+          enclosures = ET.parse(feed_path).getroot().findall(".//enclosure")
+          matches = [item for item in enclosures if item.get(sparkle + "edSignature") == expected_signature]
+          if len(matches) != 1:
+              raise SystemExit("Sparkle feed does not contain exactly one signature matching the update ZIP.")
+          enclosure = matches[0]
+          if enclosure.get("length") != str(os.path.getsize(archive_path)):
+              raise SystemExit("Sparkle feed archive length does not match the update ZIP.")
+          expected = "https://github.com/" + os.environ["GITHUB_REPOSITORY"] + "/releases/download/"
+          if not enclosure.get("url", "").startswith(expected):
+              raise SystemExit("Sparkle feed enclosure does not use the versioned HTTPS release URL.")
+          print("Verified production Sparkle Ed25519 signature and versioned HTTPS enclosure.")
+          PY
       - name: Pin the fork tag to the exact upstream source commit
         run: |
           set -euo pipefail
@@ -375,7 +630,7 @@ jobs:
           else
             git -C automation push origin "refs/tags/$SOURCE_TAG:refs/tags/$SOURCE_TAG"
           fi
-      - name: Publish the DMG and checksum
+      - name: Publish the Intel installer and update feed
         run: |
           set -euo pipefail
           cd release-assets
@@ -383,8 +638,24 @@ jobs:
           args=(--verify-tag --title "DeepSeek Harness $SOURCE_TAG · Intel Mac" --notes-file RELEASE_NOTES.md)
           if [[ "$SOURCE_TAG" == *-* ]]; then args+=(--prerelease); fi
           if gh release view "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$SOURCE_TAG" ./*.dmg ./*.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$SOURCE_TAG" ./*.dmg ./*.zip ./*.sha256 --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit "$SOURCE_TAG" "${args[@]}" --draft=false --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$SOURCE_TAG" ./*.dmg ./*.sha256 "${args[@]}" --repo "$GITHUB_REPOSITORY"
+            gh release create "$SOURCE_TAG" ./*.dmg ./*.zip ./*.sha256 "${args[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
+
+          feed_asset="appcast-$UPDATE_CHANNEL.xml"
+          feed_notes="$RUNNER_TEMP/SPARKLE_FEED_NOTES.md"
+          cat > "$feed_notes" <<EOF
+          Public Sparkle appcast feed for DeepSeek Harness.
+
+          Updated from the official $SOURCE_TAG source tag ($VERIFIED_SOURCE_SHA).
+          This prerelease contains update metadata and is not an application release.
+          EOF
+          feed_args=(--title 'DeepSeek Harness Sparkle appcast feeds' --notes-file "$feed_notes" --prerelease)
+          if gh release view sparkle-feed --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload sparkle-feed "$feed_asset" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit sparkle-feed "${feed_args[@]}" --draft=false --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create sparkle-feed "$feed_asset" "${feed_args[@]}" --repo "$GITHUB_REPOSITORY"
           fi
