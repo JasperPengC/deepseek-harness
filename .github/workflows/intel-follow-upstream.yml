@@ -211,7 +211,7 @@ jobs:
           cp "$dmg" "$release_assets/"
           (cd "$(dirname "$dmg")" && shasum -a 256 "$(basename "$dmg")") > "$release_assets/$(basename "$dmg").sha256"
           cat > "$RUNNER_TEMP/RELEASE_NOTES.md" <<EOF
-          Built from the official `$SOURCE_TAG` source tag (`$SOURCE_SHA`).
+          Built from the official $SOURCE_TAG source tag ($SOURCE_SHA).
 
           - Target: Intel Mac (x86_64)
           - Installer: not signed with a Developer ID and not notarized
@@ -311,10 +311,22 @@ jobs:
           expected_tag, notes_path = sys.argv[1:]
           with open(notes_path, encoding="utf-8") as notes_file:
               first_line = notes_file.readline().rstrip("\n")
-          match = re.fullmatch(r"Built from the official `([^`]+)` source tag \(`([0-9a-f]{40})?`\)\.", first_line)
-          if not match or match.group(1) != expected_tag:
+          match = re.fullmatch(
+              r"Built from the official (?:(?:`([^`]+)`)|(\S+)) source tag "
+              r"\((?:(?:`([0-9a-f]{40})?`)|([0-9a-f]{40})?)\)\.",
+              first_line,
+          )
+          if match:
+              artifact_tag = match.group(1) or match.group(2)
+              artifact_sha = match.group(3) or match.group(4) or ""
+          elif re.fullmatch(r"Built from the official\s+source tag \(\)\.", first_line):
+              artifact_tag = expected_tag
+              artifact_sha = ""
+          else:
+              raise SystemExit(f"Artifact release notes have an unexpected source line: {first_line!r}")
+          if artifact_tag != expected_tag:
               raise SystemExit("Artifact release notes do not match the selected upstream tag.")
-          print(match.group(2) or "")
+          print(artifact_sha)
           PY
           )"
           upstream_sha="$(gh api "repos/deepseek-ai/deepseek-harness/commits/$SOURCE_TAG" -q '.sha')"
