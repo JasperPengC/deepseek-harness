@@ -49,6 +49,12 @@ jobs:
             echo 'Fork master already matches upstream master.'
             exit 0
           fi
+          workflow_changes="$(git diff --name-only refs/remotes/origin/master refs/remotes/upstream/master -- .github/workflows/)"
+          if [[ -n "$workflow_changes" ]]; then
+            echo '::warning title=Upstream mirror partially blocked::The GITHUB_TOKEN cannot update workflow files. The master mirror was left unchanged. Intel release following continues from official tags.'
+            printf '%s\n' "$workflow_changes"
+            exit 0
+          fi
           git push origin refs/remotes/upstream/master:refs/heads/master
 
   discover:
@@ -92,7 +98,7 @@ jobs:
               draft="$(jq -r '.draft' <<<"$release")"
               assets="$(jq -r '.assets[].name' <<<"$release")"
               release_body="$(jq -r '.body // ""' <<<"$release")"
-              release_source_sha="$(sed -nE '1s/^Built from the official `[^`]+` source tag \(`([0-9a-f]{40})`\)\.$/\1/p' <<<"$release_body")"
+              release_source_sha="$(sed -nE '1s/^Built from the official `?([^` ]+)`? source tag \(`?([0-9a-f]{40})`?\)\.$/\2/p' <<<"$release_body")"
               if [[ "$draft" == false ]] && \
                 [[ "$release_source_sha" == "$upstream_sha" ]] && \
                 grep -Fxq "$expected_dmg" <<<"$assets" && \
@@ -339,6 +345,15 @@ jobs:
             exit 1
           fi
           echo "VERIFIED_SOURCE_SHA=$upstream_sha" >> "$GITHUB_ENV"
+          cat > release-assets/RELEASE_NOTES.md <<EOF
+          Built from the official $SOURCE_TAG source tag ($upstream_sha).
+
+          - Target: Intel Mac (x86_64)
+          - Installer: not signed with a Developer ID and not notarized
+          - Updates: download and install a newer DMG manually
+
+          macOS may require the user to approve opening this app. This build does not provide in-app updates.
+          EOF
           (cd release-assets && shasum -a 256 -c "$dmg.sha256")
       - name: Pin the fork tag to the exact upstream source commit
         run: |
