@@ -71,9 +71,69 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_TAG: ${{ inputs.source_tag || '' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           refs="$(git ls-remote --tags --refs https://github.com/deepseek-ai/deepseek-harness.git 'refs/tags/dsh-v*' | awk '{print $2}' | sed 's#^refs/tags/##')"
+          newest_tag="$(UPSTREAM_TAGS="$refs" python3 - <<'PY'
+          import os
+          import re
+          from functools import cmp_to_key
+
+          pattern = re.compile(
+              r"^dsh-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+              r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+          )
+
+          def parse(tag):
+              match = pattern.fullmatch(tag)
+              if match is None:
+                  raise SystemExit(f"Unsupported upstream semantic version tag: {tag}")
+              core = tuple(int(match.group(index)) for index in range(1, 4))
+              raw_prerelease = match.group(4)
+              if raw_prerelease is None:
+                  return core, None
+              prerelease = []
+              for identifier in raw_prerelease.split("."):
+                  if identifier.isdigit():
+                      if len(identifier) > 1 and identifier.startswith("0"):
+                          raise SystemExit(f"Invalid numeric prerelease identifier in {tag}")
+                      prerelease.append((0, int(identifier)))
+                  else:
+                      prerelease.append((1, identifier))
+              return core, tuple(prerelease)
+
+          def compare(left, right):
+              left_core, left_pre = parse(left)
+              right_core, right_pre = parse(right)
+              if left_core != right_core:
+                  return (left_core > right_core) - (left_core < right_core)
+              if left_pre is None or right_pre is None:
+                  if left_pre is None and right_pre is None:
+                      return (left > right) - (left < right)
+                  # A stable release outranks prereleases with the same core version.
+                  return 1 if left_pre is None else -1
+              for left_id, right_id in zip(left_pre, right_pre):
+                  if left_id == right_id:
+                      continue
+                  if left_id[0] != right_id[0]:
+                      return 1 if left_id[0] == 1 else -1
+                  return (left_id[1] > right_id[1]) - (left_id[1] < right_id[1])
+              if len(left_pre) != len(right_pre):
+                  return (len(left_pre) > len(right_pre)) - (len(left_pre) < len(right_pre))
+              return (left > right) - (left < right)
+
+          tags = [tag for tag in os.environ["UPSTREAM_TAGS"].splitlines() if tag]
+          if tags:
+              for tag in tags:
+                  parse(tag)
+              print(max(tags, key=cmp_to_key(compare)))
+          PY
+          )"
+          if [[ -z "$newest_tag" ]]; then
+            echo 'No upstream dsh-v* tags were found.' >&2
+            exit 1
+          fi
           if [[ -n "$REQUESTED_TAG" ]]; then
             if [[ ! "$REQUESTED_TAG" =~ ^dsh-v[0-9][0-9A-Za-z.-]*$ ]] || ! grep -Fxq "$REQUESTED_TAG" <<<"$refs"; then
               echo "Requested upstream tag is invalid or missing: $REQUESTED_TAG" >&2
@@ -81,11 +141,17 @@ jobs:
             fi
             source_tag="$REQUESTED_TAG"
           else
-            source_tag="$(printf '%s\n' "$refs" | sort -Vr | head -n 1)"
+            source_tag="$newest_tag"
           fi
           if [[ -z "$source_tag" ]]; then
             echo 'No upstream dsh-v* tags were found.' >&2
             exit 1
+          fi
+          if [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" && -n "$REQUESTED_TAG" ]]; then
+            if [[ "$source_tag" != "$newest_tag" ]]; then
+              echo "Default-branch publication must follow the newest official tag ($newest_tag), not $source_tag." >&2
+              exit 1
+            fi
           fi
           if [[ "$source_tag" == *-* ]]; then
             update_channel=nightly
@@ -249,15 +315,16 @@ jobs:
             feed_base_url="${DSH_SPARKLE_FEED_BASE_URL%/}"
             signing_mode=production
           else
+            umask 077
             swift -e 'import CryptoKit; import Foundation; let key = Curve25519.Signing.PrivateKey(); try Data((key.rawRepresentation.base64EncodedString() + "\n").utf8).write(to: URL(fileURLWithPath: CommandLine.arguments[1])); print(key.publicKey.rawRepresentation.base64EncodedString())' "$key_file" > "$RUNNER_TEMP/sparkle-ed-public-key"
             public_key="$(cat "$RUNNER_TEMP/sparkle-ed-public-key")"
             feed_base_url="https://updates.example.invalid/$GITHUB_REPOSITORY/$SOURCE_TAG"
             signing_mode=validation
           fi
-          chmod 600 "$key_file"
           [[ "$public_key" =~ ^[A-Za-z0-9+/]{43}=$ ]]
           echo "SPARKLE_ED_PUBLIC_KEY=$public_key" >> "$GITHUB_ENV"
           if [[ "$signing_mode" == validation ]]; then
+            chmod 600 "$key_file"
             echo "SPARKLE_ED_PRIVATE_KEY_FILE=$key_file" >> "$GITHUB_ENV"
           fi
           echo "DSH_SPARKLE_FEED_BASE_URL=$feed_base_url" >> "$GITHUB_ENV"
@@ -496,8 +563,8 @@ jobs:
           with open(notes_path, encoding="utf-8") as notes_file:
               first_line = notes_file.readline().rstrip("\n")
           match = re.fullmatch(
-              r"Built from the official (?:(?:`([^`]+)`)|(\S+)) source tag "
-              r"\((?:(?:`([0-9a-f]{40})?`)|([0-9a-f]{40})?)\)\.",
+              r"Built from the official (?:(?:\x60([^\x60]+)\x60)|(\S+)) source tag "
+              r"\((?:(?:\x60([0-9a-f]{40})?\x60)|([0-9a-f]{40})?)\)\.",
               first_line,
           )
           if match:
@@ -550,6 +617,7 @@ jobs:
           SPARKLE_ED_PUBLIC_KEY: ${{ vars.SPARKLE_ED_PUBLIC_KEY }}
         run: |
           set -euo pipefail
+          umask 077
           expected_feed_base="https://github.com/$GITHUB_REPOSITORY/releases/download/sparkle-feed"
           if [[ "$DSH_SPARKLE_FEED_BASE_URL" != "$expected_feed_base" ]]; then
             echo "DSH_SPARKLE_FEED_BASE_URL must equal $expected_feed_base for this publisher." >&2
@@ -561,7 +629,7 @@ jobs:
             echo 'SPARKLE_ED_PRIVATE_KEY must contain the base64-encoded 32-byte Sparkle Ed25519 private seed.' >&2
             exit 1
           fi
-          derived_public_key="$(swift -e 'import CryptoKit; import Foundation; guard let raw = Data(base64Encoded: CommandLine.arguments[1]) else { fatalError("Invalid base64 private key") }; let key = try Curve25519.Signing.PrivateKey(rawRepresentation: raw); print(key.publicKey.rawRepresentation.base64EncodedString())' "$private_key")"
+          derived_public_key="$(printf '%s\n' "$private_key" | swift -e 'import CryptoKit; import Foundation; guard let encoded = readLine(strippingNewline: true), let raw = Data(base64Encoded: encoded) else { fatalError("Invalid base64 private key") }; let key = try Curve25519.Signing.PrivateKey(rawRepresentation: raw); print(key.publicKey.rawRepresentation.base64EncodedString())')"
           if [[ "$derived_public_key" != "$SPARKLE_ED_PUBLIC_KEY" ]]; then
             echo 'SPARKLE_ED_PRIVATE_KEY does not match the configured SPARKLE_ED_PUBLIC_KEY.' >&2
             exit 1
