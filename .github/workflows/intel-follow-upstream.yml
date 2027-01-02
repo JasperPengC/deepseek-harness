@@ -61,6 +61,8 @@ jobs:
   discover:
     name: Find the newest upstream tag
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     outputs:
       source_tag: ${{ steps.tag.outputs.source_tag }}
       release_needed: ${{ steps.tag.outputs.release_needed }}
@@ -209,6 +211,33 @@ jobs:
             exit 1
           fi
           if [[ "$feed_needed" == true ]]; then release_needed=true; fi
+
+          if [[ "$release_needed" == true && \
+            "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" && \
+            "$GITHUB_EVENT_NAME" == schedule ]]; then
+            attempt_ref="refs/tags/intel-attempts/$source_tag"
+            attempt_status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Accept: application/vnd.github+json' \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/git/ref/$attempt_ref")"
+            case "$attempt_status" in
+              200)
+                echo "Scheduled build for $source_tag was already attempted; skipping automatic retry."
+                release_needed=false
+                ;;
+              404)
+                gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                  -f ref="$attempt_ref" \
+                  -f sha="$GITHUB_SHA" >/dev/null
+                echo "Recorded the scheduled build attempt for $source_tag."
+                ;;
+              *)
+                echo "Could not check scheduled build attempt for $source_tag (HTTP $attempt_status)." >&2
+                exit 1
+                ;;
+            esac
+          fi
+
           echo "source_tag=$source_tag" >> "$GITHUB_OUTPUT"
           echo "update_channel=$update_channel" >> "$GITHUB_OUTPUT"
           echo "release_needed=$release_needed" >> "$GITHUB_OUTPUT"
